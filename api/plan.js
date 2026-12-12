@@ -82,8 +82,8 @@ module.exports = async function handler(req, res) {
   if (expectedCode && req.headers["x-app-access-code"] !== expectedCode) {
     return res.status(401).json({ error: "Access code is missing or incorrect." });
   }
-  if (!process.env.OPENAI_API_KEY) {
-    return res.status(503).json({ error: "AI backend is not configured yet. Add OPENAI_API_KEY to the deployment environment variables." });
+  if (!process.env.GEMINI_API_KEY) {
+    return res.status(503).json({ error: "AI backend is not configured yet. Add GEMINI_API_KEY to the deployment environment variables." });
   }
 
   const body = req.body && typeof req.body === "object" ? req.body : {};
@@ -125,27 +125,47 @@ AI recommendation must be exactly one of APPROVE FOR HUMAN REVIEW, REVISE, or RE
   const input = `CAMPAIGN BRIEF\n${brief}\n\nPROJECT STRATEGY NOTES\n${strategyNotes || "NOT PROVIDED"}\n\nPRODUCT FACTS / EVIDENCE / RESTRICTIONS\n${evidenceNotes || "NOT PROVIDED"}\n\nPLANNING SETTINGS\nStart: ${start}\nEnd: ${end}\nFrequency: ${frequency} per channel per week\nPreferred time: ${time || "18:00"}\nChannels: ${channels.join(", ")}\nFormat preferences:\n${channelText}`;
 
   try {
-    const apiResponse = await fetch("https://api.openai.com/v1/responses", {
+    // Gemini's free-tier Flash model is used by default. Keep the key server-side.
+    // Gemini structured output accepts a JSON response schema; remove JSON-Schema-only
+    // strictness/array-bound keywords that are not needed by the API response schema.
+    const toGeminiSchema = (node) => {
+      if (Array.isArray(node)) return node.map(toGeminiSchema);
+      if (!node || typeof node !== "object") return node;
+      const out = {};
+      for (const [key, value] of Object.entries(node)) {
+        if (["additionalProperties", "minItems", "maxItems"].includes(key)) continue;
+        out[key] = toGeminiSchema(value);
+      }
+      return out;
+    };
+    const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+    const apiResponse = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
       method: "POST",
       headers: {
-        "Authorization": `Bearer ${process.env.OPENAI_API_KEY}`,
+        "x-goog-api-key": process.env.GEMINI_API_KEY,
         "Content-Type": "application/json"
       },
       body: JSON.stringify({
-        model: process.env.OPENAI_MODEL || "gpt-6.2-astra",
-        store: false,
-        instructions,
-        input,
-        text: { format: { type: "json_schema", name: "xiaomi_campaign_plan", strict: true, schema } }
+        systemInstruction: { parts: [{ text: instructions }] },
+        contents: [{ role: "user", parts: [{ text: input }] }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          responseSchema: toGeminiSchema(schema),
+          temperature: 0.7
+        }
       })
     });
     const result = await apiResponse.json();
     if (!apiResponse.ok) {
-      console.error("OpenAI API error", apiResponse.status, result);
-      return res.status(502).json({ error: "The AI provider returned an error. Check model access, API billing and deployment logs." });
+      console.error("Gemini API error", apiResponse.status, result);
+      const providerMessage = result?.error?.message;
+      return res.status(502).json({ error: providerMessage || "Gemini returned an error. Check the API key, free-tier model availability, rate limits and Vercel logs." });
     }
-    const outputText = result.output_text || (result.output || []).flatMap(item => item.content || []).filter(item => item.type === "output_text").map(item => item.text).join("");
-    if (!outputText) return res.status(502).json({ error: "The AI returned no structured campaign proposal." });
+    const outputText = (result.candidates || []).flatMap(candidate => candidate.content?.parts || []).map(part => part.text || "").join("").trim();
+    if (!outputText) {
+      console.error("Gemini returned no text", result.promptFeedback || result.candidates?.[0]?.finishReason);
+      return res.status(502).json({ error: "Gemini returned no structured campaign proposal. The request may have been blocked or hit a response limit." });
+    }
     const plan = JSON.parse(outputText);
     plan.planning_metadata = {
       start, end, frequency_per_channel_per_week: frequency,
